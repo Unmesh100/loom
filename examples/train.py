@@ -6,8 +6,8 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Sequence
-from dataclasses import asdict
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import asdict, replace
 from pathlib import Path
 
 # Import Loom before torch to set the CUDA allocator defaults.
@@ -30,6 +30,7 @@ from loom.cli import (
 )
 from loom.engine import Microbatch
 from loom.hardware import resolve_peak
+from loom.kernels.rounding import microstep_seed
 from loom.layers.lora_config import LoRAConfig
 from loom.models import MODEL_NAMES, PRESETS, Model, build_model
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
@@ -81,6 +82,23 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         _run_steps(args, config, device, model, trainer)
 
 
+def seeded_steps(
+    steps: Iterable[list[Microbatch]], seed: int
+) -> Iterator[list[Microbatch]]:
+    """Derive each microbatch's stochastic rounding seed from the run seed.
+
+    Count microsteps across updates, since packing can give each update a
+    different number of microbatches. Every rank sees the same counts.
+    """
+    micro_step = 0
+    for microbatches in steps:
+        yield [
+            replace(batch, sr_seed=microstep_seed(seed, micro_step + i))
+            for i, batch in enumerate(microbatches)
+        ]
+        micro_step += len(microbatches)
+
+
 def _run_steps(
     args: argparse.Namespace,
     config: TrainingConfig,
@@ -94,17 +112,20 @@ def _run_steps(
     if precision_metrics.pop("expert_precision", None) is not None:
         precision_metrics["ep_backend"] = "peer" if layout.ep > 1 else None
     adapter = model.lora_adapters[0] if model.lora_adapters else None
-    batches = sharegpt_batches(
-        model=args.model,
-        vocab_size=model.vocab_size,
-        data=args.data,
-        context_length=args.context_length,
-        batch_tokens=args.batch_tokens,
-        pack_tokens=args.pack_tokens,
-        parallelism=layout,
-        rank=rank,
-        seed=args.seed,
-        device=device,
+    batches = seeded_steps(
+        sharegpt_batches(
+            model=args.model,
+            vocab_size=model.vocab_size,
+            data=args.data,
+            context_length=args.context_length,
+            batch_tokens=args.batch_tokens,
+            pack_tokens=args.pack_tokens,
+            parallelism=layout,
+            rank=rank,
+            seed=args.seed,
+            device=device,
+        ),
+        args.seed,
     )
     device_name = torch.cuda.get_device_name(device)
     peak = resolve_peak(device_name, "bfloat16")["tflops_per_gpu"]
@@ -252,7 +273,12 @@ def main() -> None:
         help="maximum document length (default up to 32768)",
     )
     add_microbatch_tokens_argument(parser)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="seed for adapter initialization, data sampling and stochastic rounding",
+    )
     parser.add_argument(
         "--data",
         type=Path,
