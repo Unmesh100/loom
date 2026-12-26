@@ -318,6 +318,46 @@ def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
 
 
 @_single_process_dcp
+def test_weights_only_load_into_live_optimizer_refreshes_masters(
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(12)
+    model = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+    lr = 1e-2
+    state = TrainingState(*training_optimizer(model, torch.device("cpu"), lr))
+    assert isinstance(state.optimizer, MasterAdamW)
+
+    def update() -> None:
+        for p in model.parameters():
+            p.grad = torch.ones_like(p)
+        state.optimizer.step()
+        state.optimizer.zero_grad(set_to_none=True)
+
+    update()
+    dcp.save({"train": state}, checkpoint_id=tmp_path)
+    saved = {n: p.detach().clone() for n, p in model.named_parameters()}
+    for _ in range(20):
+        update()
+    live = {
+        p: {k: v.clone() for k, v in state.optimizer.state[p].items() if k != "master"}
+        for p in model.parameters()
+    }
+    weights = state.model_state_dict()
+    dcp.load({"train": weights}, checkpoint_id=tmp_path)
+    state.load_state_dict(weights)
+    for name, p in model.named_parameters():
+        assert torch.equal(p, saved[name])
+        entry = state.optimizer.state[p]
+        assert torch.equal(entry["master"], p.float())
+        for key, value in live[p].items():
+            assert torch.equal(entry[key], value)
+    update()
+    for name, p in model.named_parameters():
+        # One AdamW step from the loaded weights, not from the stale masters.
+        assert (p.float() - saved[name].float()).abs().max() <= 1.5 * lr
+
+
+@_single_process_dcp
 @pytest.mark.gpu
 def test_dcp_restores_fractional_offload(tmp_path: Path) -> None:
     def state(fraction: float) -> TrainingState:
@@ -413,6 +453,12 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
         torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
         assert torch.all(full(resumed)["weight"] < 1)
         source = resumed
+    # A weights-only load also replaces masters sharded across replicas.
+    weights = source.model_state_dict()
+    dcp.load({"train": weights}, checkpoint_id=root / "master-fsdp-2")
+    source.load_state_dict(weights)
+    loaded = full(source)
+    assert torch.equal(loaded["master"], loaded["weight"].float())
 
 
 def _fsdp_resume(rank: int, root: Path) -> None:

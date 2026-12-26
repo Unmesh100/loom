@@ -240,7 +240,11 @@ class TrainingState:
         return self._checkpoint(model_state, optimizer_state)
 
     def model_state_dict(self) -> dict:
-        """DCP destination for a weights-only load, with no Adam allocations."""
+        """DCP destination for a weights-only load, with no Adam allocations.
+
+        Loading it keeps live AdamW moments and step counts. Existing FP32
+        masters take the loaded weights, so the next update starts from them.
+        """
         return self._checkpoint(get_model_state_dict(self.model), None)
 
     def _checkpoint(self, model_state: dict, optimizer_state: dict | None) -> dict:
@@ -302,6 +306,8 @@ class TrainingState:
         for alias, name in self._aliases():
             model_state[alias] = model_state[name]
         set_model_state_dict(self.model, model_state)
+        if "optimizer" not in state_dict:
+            self._refresh_masters()
         self.step = state_dict["step"]
         # Restoring frozen expert weights invalidates the prepared operands
         # referenced by captured kernels. Rebuild before the next request.
@@ -310,6 +316,23 @@ class TrainingState:
 
             graphs.close()
             _warmup_moe_graphs(model)
+
+    def _refresh_masters(self) -> None:
+        # AdamW updates the master and copies it over the compute weight.
+        # A stale master would silently discard a weights-only load.
+        opt = self.optimizer
+        if not isinstance(opt, MasterAdamW):
+            return
+        opt.synchronize_offload()
+        shards = opt.shards or {}
+        for group in opt.param_groups:
+            for param in group["params"]:
+                master = opt.state.get(param, {}).get("master")
+                if master is None:
+                    continue
+                shard = shards.get(param)
+                weight = param.detach()
+                local(master).copy_(shard.view(weight) if shard else local(weight))
 
     def _restore_adam(self, model: dict, saved: dict) -> None:
         # A step of -1 marks a parameter that has never had a gradient.
