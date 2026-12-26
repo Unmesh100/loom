@@ -6,12 +6,14 @@ import json
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from functools import cache
+from typing import cast
 
 import torch
 from torch import nn
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
+    get_optimizer_state_dict,
     get_state_dict,
     set_model_state_dict,
     set_optimizer_state_dict,
@@ -103,8 +105,6 @@ class TrainingState:
         if ep is None:
             return model, optimizer
         shards = expert_shards(self.model)
-        # Full fine-tuning synchronizes activity across all ranks, so its
-        # scalar Adam step is independent of the expert partition.
         full = full_fine_tuning(self.model)
 
         @cache
@@ -125,13 +125,11 @@ class TrainingState:
                 mesh_dim_names=("ep", *inner.mesh_dim_names),
             )
 
-        def view(
-            value: torch.Tensor, owner: torch.Tensor, *, scalar: bool = False
-        ) -> torch.Tensor:
+        def view(value: torch.Tensor, owner: torch.Tensor) -> torch.Tensor:
             if loading:
                 assert isinstance(value, DTensor)
                 local = value.to_local()
-                if isinstance(owner, DTensor) and not scalar:
+                if isinstance(owner, DTensor):
                     # from_local moves data to the mesh device. Reuse the
                     # owner's layout for CPU state without a GPU copy.
                     if local.device.type != owner.device_mesh.device_type:
@@ -150,7 +148,7 @@ class TrainingState:
                         shape=owner.shape,
                         stride=owner.stride(),
                     )
-                return local.reshape(()) if scalar else local
+                return local
             # Dormant slots stage on CPU even for a CUDA model. Building
             # metadata around each tensor on its own device avoids copying them.
             device = value.device.type
@@ -164,10 +162,7 @@ class TrainingState:
                     ),
                     stride=value.stride(),
                 )
-            # Each owner can have its own lazy Adam counter. A scalar step
-            # would otherwise be deduplicated by DCP as replicated state.
-            local = value.reshape(1) if scalar else value
-            return DTensor.from_local(local, mesh(device), [Shard(0)])
+            return DTensor.from_local(value, mesh(device), [Shard(0)])
 
         weights = model.copy()
         moments = optimizer["state"].copy()
@@ -189,9 +184,12 @@ class TrainingState:
                     weight = owner
             weights[name] = view(model[name], weight)
             if name in moments:
+                # The trainer gives every owner a gradient, possibly zero,
+                # whenever any rank used a leaf. All owners step together, so
+                # one replicated Adam step resumes at any EP degree, or without EP.
                 moments[name] = {
-                    key: view(moment, owner, scalar=key == "step")
-                    if isinstance(moment, torch.Tensor) and not (key == "step" and full)
+                    key: view(moment, owner)
+                    if isinstance(moment, torch.Tensor) and key != "step"
                     else moment
                     for key, moment in moments[name].items()
                 }
@@ -254,7 +252,10 @@ class TrainingState:
             del model_state[name]
         state = {"model": model_state, "step": self.step}
         if optimizer_state is not None:
-            state["optimizer"] = saved
+            state["optimizer"] = {
+                **saved,
+                "param_groups": _layout_free_groups(saved["param_groups"]),
+            }
         model = self.model
         if isinstance(model, Model) and model.max_lora_config is not None:
             # One DCP leaf keeps the schema independent of which slots are vacant.
@@ -337,10 +338,32 @@ class TrainingState:
             gather_weights(params, replicas, group)
 
         opt = self._adam_template(moments=False)
+        groups = saved["param_groups"]
+        if len(groups) == 1:
+            # Restore the shared settings into this layout's own groups.
+            settings = {k: v for k, v in groups[0].items() if k != "params"}
+            live = get_optimizer_state_dict(self.model, opt)["param_groups"]
+            groups = [
+                {**settings, "params": group["params"]}
+                for group in cast(list[dict], live)
+            ]
         set_optimizer_state_dict(
             self.model,
             opt,
-            {**saved, "state": active},
+            {**saved, "state": active, "param_groups": groups},
             options=StateDictOptions(strict=False),
         )
         self.optimizer.load_state_dict(opt.state_dict())
+
+
+def _layout_free_groups(groups: list[dict]) -> list[dict]:
+    """Save one parameter group when the trainer's groups share their settings.
+
+    EP and FSDP split parameters into groups only so fused AdamW never mixes
+    tensor layouts. A checkpoint that records those groups could only resume
+    with the same parallelism.
+    """
+    settings = [{k: v for k, v in g.items() if k != "params"} for g in groups]
+    if len(groups) < 2 or any(s != settings[0] for s in settings[1:]):
+        return groups
+    return [{**settings[0], "params": [n for g in groups for n in g["params"]]}]

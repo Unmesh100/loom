@@ -15,6 +15,7 @@ from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss.model import GptOss
 from loom.parallelism import Parallelism, expert_shards
+from loom.train import training_optimizer
 from loom.training_state import TrainingState
 
 
@@ -42,7 +43,9 @@ def _batches(step: int, replica: int) -> list[Microbatch]:
     ]
 
 
-def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
+def _state(
+    *, mesh: Parallelism | None, seed: int, trainer_groups: bool = False
+) -> TrainingState:
     torch.manual_seed(seed)
     model = build_test_gpt_oss(lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}])
     with torch.no_grad():
@@ -63,6 +66,11 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
                 p.normal_(0, 0.04)
     if mesh is not None:
         mesh.configure_experts(model, tokens_per_rank=16)
+    if trainer_groups:
+        # The trainer keeps EP expert shards in their own AdamW group.
+        return TrainingState(
+            *training_optimizer(model, torch.device("cpu"), 0.003, parallelism=mesh)
+        )
     return TrainingState(
         model,
         torch.optim.AdamW(
@@ -181,3 +189,61 @@ def test_gpt_oss_ep2_matches_serial_and_resumes(
     tmp_path: Path, world: int, cp: int
 ) -> None:
     run_cpu_workers(_train_resume, str(tmp_path), world, cp, nprocs=world)
+
+
+@reference_attention()
+@reference_ep()
+def _resume_across_ep(rank: int, root: str, phase: str) -> None:
+    torch.set_num_threads(1)
+    path = Path(root)
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=(path / phase).as_uri(),
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        mesh = Parallelism(num_gpus=2, ep=2)
+        if phase == "save":
+            job = _state(mesh=mesh, seed=417, trainer_groups=True)
+            assert len(job.optimizer.param_groups) == 2
+            train_step(job.model, job.optimizer, _batches(0, rank))
+            job.step = 1
+            dcp.save({"train": job}, checkpoint_id=path / "ep2")
+            local = (job.model.state_dict(), job.optimizer.state_dict())
+            torch.save(local, path / f"rank-{rank}.pt")
+            result = train_step(job.model, job.optimizer, _batches(1, rank))
+            torch.save((result.loss, result.grad_norm), path / "next.pt")
+        else:
+            job = _state(mesh=mesh, seed=590, trainer_groups=True)
+            dcp.load({"train": job}, checkpoint_id=path / "ep1")
+            assert job.step == 1
+            weights, moments = torch.load(path / f"rank-{rank}.pt")
+            torch.testing.assert_close(job.model.state_dict(), weights, rtol=0, atol=0)
+            torch.testing.assert_close(
+                job.optimizer.state_dict(), moments, rtol=0, atol=0
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.filterwarnings(
+    r"ignore:torch\.distributed is disabled, .* in a single process:UserWarning"
+)
+@reference_attention()
+def test_lora_training_state_resumes_at_another_ep_degree(tmp_path: Path) -> None:
+    run_cpu_workers(_resume_across_ep, str(tmp_path), "save")
+    serial = _state(mesh=None, seed=590, trainer_groups=True)
+    assert len(serial.optimizer.param_groups) == 1
+    dcp.load({"train": serial}, checkpoint_id=tmp_path / "ep2")
+    assert serial.step == 1
+    # Write the serial copy before stepping, then resume it at EP2 again.
+    dcp.save({"train": serial}, checkpoint_id=tmp_path / "ep1")
+    run_cpu_workers(_resume_across_ep, str(tmp_path), "load")
+    whole_batch = [b for replica in range(2) for b in _batches(1, replica)]
+    result = train_step(serial.model, serial.optimizer, whole_batch)
+    loss, grad_norm = torch.load(tmp_path / "next.pt")
+    assert result.loss == pytest.approx(loss, abs=2e-6)
+    assert result.grad_norm == pytest.approx(grad_norm, abs=3e-7, rel=3e-5)
