@@ -418,6 +418,33 @@ def test_two_ranks_match_serial_training(
     run_cpu_workers(_worker, tmp_path, scenario)
 
 
+def _context_groups(rank: int) -> None:
+    config = TrainingConfig(parallelism=Parallelism(num_gpus=2, cp=2))
+    live = set(dist.distributed_c10d._world.pg_map)
+    for _ in range(3):
+        _, model = _pair(lora_rank=4)
+        with Trainer(model, config) as trainer:
+            group = trainer.context_group
+            assert group is not None and group in dist.distributed_c10d._world.pg_map
+            trainer.forward_backward(Microbatch(torch.arange(6)[None]))
+            assert trainer.optim_step().grad_norm > 0
+        # The context releases the CP group it created.
+        assert trainer.context_group is None
+        assert set(dist.distributed_c10d._world.pg_map) == live
+    # A host runtime keeps the CP group it supplied.
+    group = config.parallelism.create_context_group()
+    _, model = _pair(lora_rank=4)
+    adam = torch.optim.AdamW(model.parameters())
+    Trainer._from_prepared(model, adam, context_group=group)._close(failed=False)
+    assert group in dist.distributed_c10d._world.pg_map
+    dist.destroy_process_group(group)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_trainers_release_their_context_groups(tmp_path: Path) -> None:
+    run_cpu_workers(_worker, tmp_path, _context_groups)
+
+
 @reference_attention()
 def _own_group(rank: int, port: int) -> None:
     os.environ.update(
