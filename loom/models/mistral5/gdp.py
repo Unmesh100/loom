@@ -142,15 +142,16 @@ class GatedDeltaProduct(nn.Module):
         )
 
 
-def gdp_flops(
-    batch: FlopBatch, config: Mistral5Config, input_grad: bool, rank: int
-) -> FlopCount:
+def gdp_flops(batch: FlopBatch, config: Mistral5Config, input_grad: bool) -> FlopCount:
     hidden, heads = config.hidden_size, config.gdp_heads
     updates = config.gdp_householders
     key, value = heads * config.gdp_key_dim, heads * config.gdp_value_dim
     widths = (key, updates * key, updates * value)
     total = FlopCount()
-    for width in (*widths, value):
+    for name, width in zip(
+        ("wq", "wk", "wv", "wo_gate"), (*widths, value), strict=True
+    ):
+        rank = batch.lora_rank("train_attn", name)
         total += linear_flops(batch, hidden, width, input_grad=input_grad, rank=rank)
     for width in (heads, heads * updates):
         total += linear_flops(batch, hidden, width, input_grad=input_grad)
@@ -165,4 +166,5 @@ def gdp_flops(
     # State prediction and rank-one update per key, one readout per token.
     work = 2 * batch.tokens * key * config.gdp_value_dim * (2 * updates + 1)
     total += FlopCount(forward=work, backward_activation=2 * work if grad else 0)
+    rank = batch.lora_rank("train_attn", "wo")
     return total + linear_flops(batch, value, hidden, input_grad=grad, rank=rank)

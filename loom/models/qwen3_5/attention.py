@@ -109,7 +109,7 @@ def gated_attention_flops(
     *,
     window: int | None = None,
 ) -> FlopCount:
-    rank = batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+    rank = batch.lora_rank("train_attn", "q_proj")
     q = c.num_attention_heads * c.head_dim
     # Q and its output gate share one LoRA A projection.
     attn = attention_flops(

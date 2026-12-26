@@ -132,13 +132,16 @@ class Attention(nn.Module):
 
 
 def attention_flops(
-    batch: FlopBatch, config: Mistral5Config, input_grad: bool, rank: int
+    batch: FlopBatch, config: Mistral5Config, input_grad: bool
 ) -> FlopCount:
     h, n, d = config.hidden_size, config.n_heads, config.head_dim
-    grad = input_grad or bool(rank) or batch.train_base
-    total = linear_flops(batch, n * d, h, input_grad=grad, rank=rank)
-    for width in (n * d, d, d):
+    total = FlopCount()
+    for name, width in (("wq", n * d), ("wk", d), ("wv", d)):
+        rank = batch.lora_rank("train_attn", name)
         total += linear_flops(batch, h, width, input_grad=input_grad, rank=rank)
+    grad = bool(total.backward)
+    rank = batch.lora_rank("train_attn", "wo")
+    total += linear_flops(batch, n * d, h, input_grad=grad, rank=rank)
     scored = sum(length * (length + 1) // 2 for length in batch.lengths)
     dropped = sum(
         extra * (extra + 1) // 2

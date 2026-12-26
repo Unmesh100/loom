@@ -53,8 +53,8 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
         assert model.config.mla_norm_eps == 1e-5
         # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
         batch = FlopBatch(lengths=(4,))
-        repeat = mla_flops(batch, model.config, 26, True, 0, window=3)
-        shared = mla_flops(batch, model.config, 27, True, 0)
+        repeat = mla_flops(batch, model.config, 26, True, window=3)
+        shared = mla_flops(batch, model.config, 27, True)
         extra = 2 * 9 * 64 * (256 + 256)
         assert repeat == shared + FlopCount(
             forward=extra, backward_activation=2 * extra

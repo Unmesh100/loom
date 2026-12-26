@@ -14,15 +14,14 @@ from .gdp import gdp_flops
 
 def flop_count(c: Mistral5Config, b: FlopBatch) -> FlopCount:
     h, d = c.hidden_size, c.expert_latent_dim
-    attn = b.lora.rank if b.lora and b.lora.train_attn else 0
-    mlp = b.lora.rank if b.lora and b.lora.train_mlp else 0
+    mlp = b.lora_rank("train_mlp")
     grad = b.train_base
     total = FlopCount()
     for _, pattern in c.blocks:
         shortcut_grad = grad
-        mixer = gdp_flops if pattern[0] == "M" else attention_flops
-        total += mixer(b, c, grad, attn)
-        grad = grad or bool(attn)
+        mixer = (gdp_flops if pattern[0] == "M" else attention_flops)(b, c, grad)
+        total += mixer
+        grad = bool(mixer.backward)
         if len(pattern) == 1:
             continue
         mid = c.intermediate_size

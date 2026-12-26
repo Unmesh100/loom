@@ -484,7 +484,6 @@ def mla_flops(
     config: MLAConfig,
     layer_idx: int,
     input_grad: bool,
-    rank: int,
     *,
     window: int = 0,
 ) -> FlopCount:
@@ -492,18 +491,28 @@ def mla_flops(
     c = config
     h, heads = c.hidden_size, c.num_attention_heads
     qk, value = c.qk_nope_head_dim + c.qk_rope_head_dim, c.v_head_dim
-    grad = input_grad or bool(rank) or batch.train_base
-    total = linear_flops(batch, h, c.q_lora_rank, input_grad=input_grad, rank=rank)
-    total += linear_flops(batch, c.q_lora_rank, heads * qk, input_grad=grad, rank=rank)
+    q_a, q_b, kv_a, out, gate = (
+        batch.lora_rank("train_attn", name)
+        for name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj", "g_proj")
+    )
+    # The latents need gradients for an adapted or trained projection before them.
+    q_grad = input_grad or bool(q_a) or batch.train_base
+    kv_grad = input_grad or bool(kv_a) or batch.train_base
+    grad = q_grad or kv_grad or bool(q_b)
+    total = linear_flops(batch, h, c.q_lora_rank, input_grad=input_grad, rank=q_a)
+    total += linear_flops(batch, c.q_lora_rank, heads * qk, input_grad=q_grad, rank=q_b)
     total += linear_flops(
-        batch, h, c.kv_lora_rank + c.qk_rope_head_dim, input_grad=input_grad, rank=rank
+        batch, h, c.kv_lora_rank + c.qk_rope_head_dim, input_grad=input_grad, rank=kv_a
     )
     total += linear_flops(
-        batch, c.kv_lora_rank, heads * (c.qk_nope_head_dim + value), input_grad=grad
+        batch, c.kv_lora_rank, heads * (c.qk_nope_head_dim + value), input_grad=kv_grad
     )
-    total += linear_flops(batch, heads * value, h, input_grad=grad, rank=rank)
+    gated = FlopCount()
     if getattr(c, "mla_use_output_gate", False):
-        total += linear_flops(batch, h, heads * value, input_grad=input_grad, rank=rank)
+        gated = linear_flops(batch, h, heads * value, input_grad=input_grad, rank=gate)
+    total += gated + linear_flops(
+        batch, heads * value, h, input_grad=grad or bool(gated.backward), rank=out
+    )
 
     pool = getattr(c, "index_kpool", 1)
     visible = scored = 0

@@ -113,12 +113,20 @@ class Inkling2(RoutedModel):
         c = self.backbone.config
         h, heads = c.hidden_size, c.num_attention_heads
         loop = c.loop_config
-        rank = batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+        gate, relative = (
+            batch.lora_rank("train_attn", name) for name in ("gate_attn", "wr_du")
+        )
         grad = batch.train_base
         count = FlopCount()
         for i in range(c.num_hidden_layers):
             local = i in c.local_layer_ids
             for step, _ in enumerate(c.logical_layers(i)):
+                # Gate and relative query are adapted. The sink and dynamic convolution are frozen.
+                side = linear_flops(
+                    batch, h, heads * c.head_dim, input_grad=grad, rank=gate
+                ) + linear_flops(
+                    batch, h, heads * c.d_rel, input_grad=grad, rank=relative
+                )
                 attn = attention_flops(
                     batch,
                     width=h,
@@ -127,11 +135,10 @@ class Inkling2(RoutedModel):
                     head_dim=c.head_dim,
                     input_grad=grad,
                     window=c.sliding_window_size if local else None,
+                    projections=("wq_du", "wk_dv", "wv_dv", "wo_ud"),
+                    output_grad=bool(side.backward),
                 )
-                count += attn
-                # Gate and relative query are adapted. The sink and dynamic convolution are frozen.
-                for width in (heads * c.head_dim, heads * c.d_rel):
-                    count += linear_flops(batch, h, width, input_grad=grad, rank=rank)
+                count += attn + side
                 extra = (
                     heads
                     if local

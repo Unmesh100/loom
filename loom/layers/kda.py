@@ -122,14 +122,13 @@ class KDA(nn.Module):
         return self.o_proj(gated_norm(out, gate, self.o_norm, "sigmoid"))
 
 
-def kda_flops(
-    batch: FlopBatch, config: KDAConfig, input_grad: bool, rank: int
-) -> FlopCount:
+def kda_flops(batch: FlopBatch, config: KDAConfig, input_grad: bool) -> FlopCount:
     c = config.linear_attn_config
     hidden, heads, dim = config.hidden_size, c["num_heads"], c["head_dim"]
     width = heads * dim
     total = linear_flops(batch, hidden, heads, input_grad=input_grad)
-    for _ in range(3):
+    for name in ("q_proj", "k_proj", "v_proj"):
+        rank = batch.lora_rank("train_attn", name)
         total += linear_flops(batch, hidden, width, input_grad=input_grad, rank=rank)
     # LoRA targets Q/K/V and the output projection. Full training also updates the gates.
     factorized = linear_flops(batch, hidden, dim, input_grad=input_grad)
@@ -153,4 +152,5 @@ def kda_flops(
     # Prediction, state update and readout. As for GDN, exclude elementwise decay.
     work = 6 * batch.tokens * width * dim
     total += FlopCount(forward=work, backward_activation=2 * work if grad else 0)
+    rank = batch.lora_rank("train_attn", "o_proj")
     return total + linear_flops(batch, width, hidden, input_grad=grad, rank=rank)

@@ -15,8 +15,7 @@ from .checkpoint import KimiConfig
 
 def flop_count(c: KimiConfig, b: FlopBatch) -> FlopCount:
     h, d = c.hidden_size, c.routed_expert_hidden_size
-    attn = b.lora.rank if b.lora and b.lora.train_attn else 0
-    mlp = b.lora.rank if b.lora and b.lora.train_mlp else 0
+    mlp = b.lora_rank("train_mlp")
     grad = b.train_base
     total = FlopCount()
     blocks = 0
@@ -32,11 +31,9 @@ def flop_count(c: KimiConfig, b: FlopBatch) -> FlopCount:
             total += read()
         if i % c.attn_res_block_size == 0:
             blocks += 1
-        if i in c.mla_layers:
-            total += mla_flops(b, c, i, grad, attn)
-        else:
-            total += kda_flops(b, c, grad, attn)
-        grad = grad or bool(attn)
+        attn = mla_flops(b, c, i, grad) if i in c.mla_layers else kda_flops(b, c, grad)
+        total += attn
+        grad = bool(attn.backward)
         total += read()
         mid = c.intermediate_size
         if i:

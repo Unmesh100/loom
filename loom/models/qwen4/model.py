@@ -11,7 +11,7 @@ from torch import Tensor, nn
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
 from loom.kernels.residual.hyper_connection import inject
-from loom.layers.gated_delta import GatedDeltaNet
+from loom.layers.gated_delta import GDN_PROJECTIONS, GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
 from ..qwen3_5.model import QwenBackbone, SequenceInputs
@@ -189,12 +189,20 @@ class Qwen4Moe(Qwen3_5Moe):
         if batch.lora and not batch.forward_only:
             if batch.lora.train_mlp:
                 frozen = 2
-            if batch.lora.train_attn:
-                assert c.layer_types is not None
-                for i, kind in enumerate(c.layer_types):
-                    if kind != "linear_attention" or self._gdn_rank(batch):
-                        frozen = min(frozen, 2 * i + 1)
-                        break
+            assert c.layer_types is not None
+            for i, kind in enumerate(c.layer_types):
+                names = (
+                    GDN_PROJECTIONS
+                    if kind == "linear_attention"
+                    else ("q_proj", "k_proj", "v_proj", "o_proj")
+                )
+                if any(
+                    batch.lora_rank("train_attn", name)
+                    for name in names
+                    if name in self.lora_attention_targets
+                ):
+                    frozen = min(frozen, 2 * i + 1)
+                    break
         count += FlopCount(
             forward=work,
             backward_activation=work - frozen * (read + write) if frozen < reads else 0,

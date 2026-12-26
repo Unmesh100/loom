@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import lru_cache
 from itertools import accumulate
 from typing import TYPE_CHECKING, Protocol, cast
@@ -411,24 +411,31 @@ class GatedDeltaNet(nn.Module):
         return gated_norm(out, z, self.norm, self.output_gate)
 
 
+GDN_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+
+
 def gated_delta_flops(
     batch: FlopBatch,
     config: GatedDeltaConfig,
     input_grad: bool,
-    rank: int,
-    *,
-    adapt_gates: bool = True,
+    targets: Collection[str] = GDN_PROJECTIONS,
 ) -> FlopCount:
+    """`targets` lists the projections the model can adapt."""
+    qkv_rank, z_rank, a_rank, b_rank, out_rank = (
+        batch.lora_rank("train_attn", name) if name in targets else 0
+        for name in GDN_PROJECTIONS
+    )
     width, heads = config.hidden_size, config.linear_num_value_heads
     value = heads * config.linear_value_head_dim
     qkv = 2 * config.linear_num_key_heads * config.linear_key_head_dim + value
     total = FlopCount()
-    for outputs in (qkv, value):
+    for outputs, rank in (
+        (qkv, qkv_rank),
+        (value, z_rank),
+        (heads, a_rank),
+        (heads, b_rank),
+    ):
         total += linear_flops(batch, width, outputs, input_grad=input_grad, rank=rank)
-    gate = linear_flops(
-        batch, width, heads, input_grad=input_grad, rank=rank if adapt_gates else 0
-    )
-    total += gate + gate
     grad = bool(total.backward)
     # Depthwise causal convolution, then three products per token and head:
     # state prediction, rank-one state update and state readout.
@@ -441,4 +448,4 @@ def gated_delta_flops(
     )
     work = 6 * batch.tokens * config.linear_key_head_dim * value
     total += FlopCount(forward=work, backward_activation=2 * work if grad else 0)
-    return total + linear_flops(batch, value, width, rank=rank, input_grad=grad)
+    return total + linear_flops(batch, value, width, rank=out_rank, input_grad=grad)

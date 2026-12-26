@@ -113,15 +113,15 @@ class KimiK2(RoutedModel):
         return self.model.norm(x)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
-        c, lora = self.config, batch.lora
+        c = self.config
         h = c.hidden_size
-        attn = lora.rank if lora and lora.train_attn else 0
         grad = batch.train_base
         total = FlopCount()
 
         for i, layer in enumerate(self.decoder_layers()):
-            total += mla_flops(batch, c, i, grad, attn)
-            grad = grad or bool(attn)
+            attn = mla_flops(batch, c, i, grad)
+            total += attn
+            grad = bool(attn.backward)
             mlp = layer.mlp.flop_count(batch, grad)
             total += mlp
             grad = bool(mlp.backward)

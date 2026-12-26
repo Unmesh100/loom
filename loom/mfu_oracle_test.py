@@ -21,12 +21,25 @@ from loom.models.muse_glimmer.model import MuseGlimmer
         LoRAConfig(3, train_mlp=False, train_unembed=False),
         LoRAConfig(3, train_attn=False, train_unembed=False),
         LoRAConfig(3, train_attn=False, train_mlp=False),
+        # Before the first adapted projection, only the adapted inputs of
+        # each attention contraction need adjoints.
+        LoRAConfig(3, train_mlp=False, train_unembed=False, attn_targets=("v_proj",)),
+        LoRAConfig(3, train_mlp=False, train_unembed=False, attn_targets=("o_proj",)),
+        LoRAConfig(
+            3, train_mlp=False, train_unembed=False, attn_targets=("k_proj", "o_proj")
+        ),
+        LoRAConfig(3, train_unembed=False, attn_targets=("q_proj", "v_proj")),
+        LoRAConfig(
+            3, train_mlp=False, train_unembed=False, attn_targets=("gate_proj",)
+        ),
     ],
-    ids=["full", "all", "attention", "mlp", "head"],
+    ids=["full", "all", "attention", "mlp", "head", "v", "o", "ko", "qv-mlp", "gate"],
 )
 def test_useful_flops_match_native_eager_trace(
     name: str, config: LoRAConfig | None
 ) -> None:
+    if name == "gpt-oss" and config and "gate_proj" in (config.attn_targets or ()):
+        pytest.skip("GPT-OSS attention has no output gate")
     torch.manual_seed(17)
     model = (
         build_test_gpt_oss()

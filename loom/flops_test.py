@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 import torch
@@ -74,6 +75,63 @@ def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
     head = mixed.lm_head
     assert isinstance(head, LoRALinear)
     assert head.flop_count(workload).backward_weight == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "glm-5.4",
+        "gpt-oss-20b",
+        "inkling-2-mini",
+        "kimi-k2.6-nvfp4",
+        "kimi-k3",
+        "mistral-5-nano-preview",
+        "muse-glimmer-1.5",
+        "qwen3-4b",
+        "qwen3.5-35b-a3b",
+        "qwen4-35b-a3b",
+    ],
+)
+def test_attention_targets_count_only_selected_projections(name: str) -> None:
+    model = build_model(name, device="meta", lora_rank=4)
+    projections = sorted(
+        {
+            m.projection
+            for m in model.modules()
+            if isinstance(m, LoRALinear) and m.lora_target == "train_attn"
+        }
+    )
+
+    def count(lora: LoRAConfig) -> FlopCount:
+        return model.flop_count(FlopBatch(lengths=(96, 33), lora=lora))
+
+    base, every = count(LoRAConfig(8, train_attn=False)), count(LoRAConfig(8))
+    single = [count(LoRAConfig(8, attn_targets=(p,))) for p in projections]
+    # Forward adapter work on independent projections adds up.
+    parts = [c.forward - base.forward for c in single]
+    assert all(part > 0 for part in parts)
+    assert sum(parts) == every.forward - base.forward
+    assert count(LoRAConfig(8, attn_targets=tuple(projections))) == every
+
+
+@pytest.mark.parametrize("name", ["qwen3.5-35b-a3b", "qwen4-35b-a3b"])
+def test_adapter_targets_match_narrowed_model_targets(name: str) -> None:
+    model = build_model(name, device="meta")
+    lora = LoRAConfig(8, train_mlp=False, train_unembed=False)
+    lengths = (96, 33)
+    every = model.flop_count(FlopBatch(lengths=lengths, lora=lora))
+    qkvo = ("k_proj", "o_proj", "q_proj", "v_proj")
+    adapter = model.flop_count(
+        FlopBatch(lengths=lengths, lora=replace(lora, attn_targets=qkvo))
+    )
+    # A host can instead narrow the targets on the model, as Miles does.
+    setattr(model, "lora_attention_targets", qkvo)
+    assert adapter == model.flop_count(FlopBatch(lengths=lengths, lora=lora))
+    # Frozen GDN layers before the first full attention layer need no gradients.
+    assert adapter.backward_activation < every.backward_activation
 
 
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:

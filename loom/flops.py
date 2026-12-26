@@ -68,6 +68,10 @@ class FlopBatch:
     def train_base(self) -> bool:
         return self.lora is None and not self.forward_only
 
+    def lora_rank(self, target: str, projection: str | None = None) -> int:
+        """The requested adapter's rank on one projection, or zero without one."""
+        return self.lora.rank_for(target, projection) if self.lora else 0
+
     def gemm(
         self,
         rows: int,

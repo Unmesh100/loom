@@ -16,12 +16,16 @@ if TYPE_CHECKING:
 
 def flop_count(c: MuseGlimmerTextConfig, batch: FlopBatch) -> FlopCount:
     width = c.hidden_size
-    rank = batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+    rank = batch.lora_rank("train_attn", "gate_proj")
     grad = batch.train_base
     total = FlopCount()
     assert c.layer_types is not None
     for kind in c.layer_types:
-        attn = attention_flops(
+        # The output gate has its own projection and independent LoRA factors.
+        gate = linear_flops(
+            batch, width, c.num_attention_heads * c.head_dim, input_grad=grad, rank=rank
+        )
+        attn = gate + attention_flops(
             batch,
             width=width,
             heads=c.num_attention_heads,
@@ -29,10 +33,7 @@ def flop_count(c: MuseGlimmerTextConfig, batch: FlopBatch) -> FlopCount:
             head_dim=c.head_dim,
             input_grad=grad,
             window=c.sliding_window if kind == "sliding_attention" else None,
-        )
-        # The output gate has its own projection and independent LoRA factors.
-        attn += linear_flops(
-            batch, width, c.num_attention_heads * c.head_dim, input_grad=grad, rank=rank
+            output_grad=bool(gate.backward),
         )
         mlp = mlp_flops(batch, width, c.intermediate_size, bool(attn.backward))
         total += attn + mlp

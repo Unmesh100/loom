@@ -297,9 +297,8 @@ class Glm5(RoutedModel):
         return layout.restore(out)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
-        c, lora = self.config, batch.lora
+        c = self.config
         h = c.hidden_size
-        attn = lora.rank if lora and lora.train_attn else 0
         grad = batch.train_base
         total = FlopCount()
 
@@ -327,17 +326,13 @@ class Glm5(RoutedModel):
                 layer = layers[i]
                 total += hc(grad)
                 if isinstance(layer.self_attn, KDA):
-                    total += kda_flops(batch, c, grad, attn)
+                    attn = kda_flops(batch, c, grad)
                 else:
-                    total += mla_flops(
-                        batch,
-                        c,
-                        i,
-                        grad,
-                        attn,
-                        window=c.loop_swa_window if cycle else 0,
+                    attn = mla_flops(
+                        batch, c, i, grad, window=c.loop_swa_window if cycle else 0
                     )
-                grad = grad or bool(attn)
+                total += attn
+                grad = bool(attn.backward)
                 total += hc(grad)
                 mlp = layer.mlp.flop_count(batch, grad)
                 total += mlp
